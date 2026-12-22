@@ -1,6 +1,6 @@
 # LlamaHerder
 
-A desktop launcher for llama.cpp's `llama-server` on Linux. Pick a model and LlamaHerder works out how much
+A desktop launcher for llama.cpp's `llama-server` on Linux and Windows. Pick a model and LlamaHerder works out how much
 context fits, which GPUs to use and how to split the model between them, then starts the server and shows
 what it is doing. It runs a model on one card, on two NVIDIA cards, on an **NVIDIA card and an Intel Arc card
 together in one process**, or across other machines through llama.cpp's RPC workers. It also steps aside for a
@@ -58,12 +58,12 @@ GPU renderer such as WanGP when that needs the card.
 
 ## Requirements
 
-- **Linux** for LlamaHerder itself (the RPC worker also runs on Windows and macOS).
-- Python 3.10+ and PyQt5.
+- **Linux**, or **Windows 11** (new, see below), for LlamaHerder itself. The RPC worker also runs on macOS.
+- Python 3.10+ and PyQt5; on Windows also psutil.
 - llama.cpp's `llama-server` (and `llama-bench` next to it for calibration). For NVIDIA + Intel in one
   process, a build with `GGML_BACKEND_DL=ON` and both the CUDA and SYCL backends; see
   [docs/B70-PLAN.md](docs/B70-PLAN.md).
-- `nvidia-smi` for NVIDIA cards, `xpu-smi` for Intel VRAM readings.
+- `nvidia-smi` for NVIDIA cards, `xpu-smi` for Intel VRAM readings on Linux (Windows asks `llama-server`).
 - llama.cpp's `rpc-server` on each worker machine, for a cluster.
 
 ## Quick start
@@ -77,6 +77,21 @@ In **File > Options**, set your model directory and the path to `llama-server` (
 is on your PATH), and add any RPC workers. Pick a model and a context size, and press **Launch**.
 With an NVIDIA and an Intel card, run **File > Calibrate GPU Split** once.
 
+### Windows, NVIDIA + Intel Arc
+
+The Windows port is new and has not been tested on a Windows machine with both cards yet.
+
+1. Install the current NVIDIA and Intel Arc drivers. The CUDA toolkit and oneAPI are not needed.
+2. From **one** [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases), download these zips and extract
+   them all into `%USERPROFILE%\llama.cpp`. The build numbers must match.
+   - `llama-bXXXX-bin-win-cuda-13.5-x64.zip`
+   - `cudart-llama-bin-win-cuda-13.5-x64.zip`
+   - `llama-bXXXX-bin-win-sycl-x64.zip`
+3. Run `llama-server.exe --list-devices` there. It should list both a `CUDA0` and a `SYCL0` card.
+4. `python -m pip install PyQt5 psutil`, then double-click `launcher.cmd`.
+
+`server_env_script` is not needed with these zips. For your own oneAPI build it can name a `.bat` or `.cmd` file.
+
 ## Configuration
 
 Settings live in `~/.config/llamaherder/config.json`, created on first run. Besides what the Options and
@@ -84,7 +99,7 @@ Sampler dialogs edit:
 
 | Key | Meaning |
 |---|---|
-| `server_env_script` | Shell script sourced for the server process only (e.g. oneAPI for the SYCL backend) |
+| `server_env_script` | Shell script (Windows: `.bat` / `.cmd`) run for the server process only (e.g. oneAPI for the SYCL backend) |
 | `llm_gpu_bus` | PCI bus id of the NVIDIA card the LLM uses (default: the last NVIDIA card) |
 | `shared_cuda_share` | Share of the layers on the NVIDIA card when both cards serve the model (calibration sets it) |
 | `shared_cuda_reserve_gb` | VRAM left free on the NVIDIA card for compute buffers (default 1.5) |

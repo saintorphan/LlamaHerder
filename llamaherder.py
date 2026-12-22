@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Llama Cluster Launcher — PyQt5 GUI for llama.cpp RPC cluster inference."""
 
+import functools
 import json
 import os
 import platform
@@ -21,7 +22,7 @@ import urllib.request
 #     the server is a llama.cpp build with dynamic backends (GGML_BACKEND_DL: CUDA and
 #     SYCL plugins in one process) and the cards are chosen with -dev CUDA0[,SYCL0].
 #     config "server_env_script" names a shell script sourced for the server process
-#     (oneAPI runtime, ONEAPI_DEVICE_SELECTOR).
+#     (oneAPI runtime, ONEAPI_DEVICE_SELECTOR); on Windows a .bat/.cmd, not needed with the release zips.
 #   - two NVIDIA cards (the old layout): chosen with CUDA_VISIBLE_DEVICES.
 # The NVIDIA LLM card is found by PCI bus id (config "llm_gpu_bus", e.g. "09:00.0";
 # default: the last NVIDIA card in bus order), because card numbers move when cards do.
@@ -30,6 +31,15 @@ import urllib.request
 _GPU_USER_PINNED = "CUDA_VISIBLE_DEVICES" in os.environ
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 MODE_LLM, MODE_SHARED = "llm", "shared"     # the LLM card only / the LLM card plus the renderer's card
+
+WINDOWS = platform.system() == "Windows"
+EXE = ".exe" if WINDOWS else ""
+MONO_FONT = "Consolas" if WINDOWS else "Monospace"
+if WINDOWS:
+    import psutil                           # process list and free RAM; Linux reads /proc
+# No console window flashing up for every nvidia-smi call when started with pythonw
+_NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if WINDOWS else {}
+_run = functools.partial(subprocess.run, **_NO_WINDOW)
 
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QColor, QFont, QIcon, QPalette, QPixmap, QPainter, QTextDocument
@@ -92,7 +102,7 @@ _DEFAULT_SAMPLER_PROFILE = {
 _DEFAULT_CONFIG = {
     "workers": [],                 # RPC workers, added in File > Options
     "model_dir": "~/models",
-    "llama_server": "~/llama.cpp/build/bin/llama-server",
+    "llama_server": "~/llama.cpp/llama-server.exe" if WINDOWS else "~/llama.cpp/build/bin/llama-server",
     "agent_port": 50053,
     "server_port": 8080,
     "local_name": f"{socket.gethostname()} (local)",
@@ -310,6 +320,12 @@ def _discover_llama_server(configured_path):
         "/usr/bin/llama-server",
         os.path.expanduser("~/.local/bin/llama-server"),
     ]
+    if WINDOWS:
+        common = [os.path.expanduser(p) for p in (
+            "~/llama.cpp/llama-server.exe",
+            "~/llama.cpp/build/bin/Release/llama-server.exe",
+            "~/llama.cpp/build/bin/llama-server.exe",
+        )]
     for p in common:
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p, True
@@ -322,6 +338,17 @@ def _discover_llama_server(configured_path):
 
 def renderer_running(names):
     """True while a Python process runs one of `names` (config "renderer_processes": scripts or -m modules)."""
+    if WINDOWS:
+        for proc in psutil.process_iter(["name"]):
+            if "python" not in (proc.info["name"] or "").lower():
+                continue
+            try:
+                argv = proc.cmdline()
+            except (psutil.Error, OSError):
+                continue
+            if any(re.split(r"[\\/]", a)[-1] in names for a in argv[1:4]):
+                return True
+        return False
     wanted = {os.fsencode(n) for n in names}
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
@@ -341,7 +368,7 @@ def renderer_running(names):
 def nvidia_cards():
     """[(index, bus id like "09:00.0")] of every NVIDIA card in PCI bus order; [] without nvidia-smi."""
     try:
-        r = subprocess.run(
+        r = _run(
             ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5,
         )
@@ -378,8 +405,17 @@ def env_from_script(path):
     path = os.path.expanduser(path or "")
     if not path or not os.path.isfile(path):
         return {}
+    if WINDOWS:
+        if not path.lower().endswith((".bat", ".cmd")):
+            return {}
+        try:                                # /u: "set" writes UTF-16, so non-English paths survive
+            r = _run(f'cmd /d /u /s /c "call "{os.path.normpath(path)}" >nul 2>&1 & set"', capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        pairs = (line.partition("=") for line in r.stdout.decode("utf-16-le", errors="replace").splitlines())
+        return {k.upper(): v for k, sep, v in pairs if sep and k}   # upper case, as os.environ has them on Windows
     try:
-        r = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; env -0', "_", path],
+        r = _run(["bash", "-c", 'source "$1" >/dev/null 2>&1; env -0', "_", path],
                            capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return {}
@@ -392,19 +428,38 @@ def env_from_script(path):
 
 
 def server_devices(server_path, env):
-    """Device names a llama-server build can see (e.g. ["CUDA0", "SYCL0"]); [] when it cannot say."""
+    """Devices a llama-server build can see, as [(name, description, total_mb, free_mb)], e.g.
+    ("SYCL0", "Intel(R) Arc(TM) Pro B70 Graphics", 32656, 32562); [] when it cannot say."""
     try:
-        r = subprocess.run([server_path, "--list-devices"], capture_output=True, text=True,
-                           timeout=60, env=env)
+        r = _run([server_path, "--list-devices"], capture_output=True, text=True,
+                 timeout=60, env=env)
     except (OSError, subprocess.SubprocessError):
         return []
-    return re.findall(r"^\s+([A-Za-z]+\d+):", r.stdout + r.stderr, re.M)
+    return [(name, desc, int(total), int(free)) for name, desc, total, free in re.findall(
+        r"^\s+([A-Za-z]+\d+): (.*) \((\d+) MiB, (\d+) MiB free\)", r.stdout + r.stderr, re.M)]
 
 
-def intel_vram():
-    """(free_mb, total_mb) of the first Intel GPU via xpu-smi, or (None, None)."""
+# The Intel card of a mixed pair: its llama.cpp device name, and what asking llama-server about it takes (Windows)
+INTEL_CARD = {"dev": "SYCL0", "server": None, "env": None, "read": None, "at": 0.0}
+
+
+def intel_card_from_server(max_age=0.0):
+    """(name, description, total_mb, free_mb) of the Intel card as llama-server lists it, at most max_age seconds
+    old, or None. Used on Windows, where xpu-smi may be missing or number an integrated GPU first."""
+    if INTEL_CARD["read"] is None or time.monotonic() - INTEL_CARD["at"] > max_age:
+        devices = server_devices(INTEL_CARD["server"], INTEL_CARD["env"]) if INTEL_CARD["server"] else []
+        INTEL_CARD["read"] = next((d for d in devices if d[0] == INTEL_CARD["dev"]), None)
+        INTEL_CARD["at"] = time.monotonic()
+    return INTEL_CARD["read"]
+
+
+def intel_vram(max_age=0.0):
+    """(free_mb, total_mb) of the Intel GPU via xpu-smi (Windows: llama-server, at most max_age s old), or (None, None)."""
+    if WINDOWS:
+        card = intel_card_from_server(max_age)
+        return (card[3], card[2]) if card else (None, None)
     try:
-        r = subprocess.run(["xpu-smi", "discovery", "-d", "0", "-j"],
+        r = _run(["xpu-smi", "discovery", "-d", "0", "-j"],
                            capture_output=True, text=True, timeout=5)
         d = json.loads(r.stdout) if r.returncode == 0 else {}
         total = int(d["memory_physical_size_byte"]) // (1024 * 1024)
@@ -425,7 +480,7 @@ def local_vram():
     total_free = total_total = 0
     ids = VRAM_VIEW["cuda"] if VRAM_VIEW["cuda"] is not None else os.environ.get("CUDA_VISIBLE_DEVICES")
     try:
-        result = subprocess.run(
+        result = _run(
             ["nvidia-smi",
              *(["--id=" + ids] if ids else []),
              "--query-gpu=memory.free,memory.total",
@@ -441,7 +496,7 @@ def local_vram():
     except Exception:
         pass
     if VRAM_VIEW["intel"]:
-        free, total = intel_vram()
+        free, total = intel_vram(max_age=20)     # polled every 2 s
         if total:
             total_free += free
             total_total += total
@@ -572,7 +627,9 @@ def gguf_model_info(path):
 
 
 def local_ram_available_mb():
-    """Return MemAvailable from /proc/meminfo in MB, or None if unavailable."""
+    """Return available system RAM (MemAvailable on Linux) in MB, or None if unavailable."""
+    if WINDOWS:
+        return psutil.virtual_memory().available // (1024 * 1024)
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -725,13 +782,16 @@ def gpu_signature(llm_idx):
     """"NVIDIA name + Intel name" of a mixed pair: a calibrated split belongs to this pair of cards."""
     names = []
     try:
-        out = subprocess.run(["nvidia-smi", "--id=" + str(llm_idx), "--query-gpu=name", "--format=csv,noheader"],
+        out = _run(["nvidia-smi", "--id=" + str(llm_idx), "--query-gpu=name", "--format=csv,noheader"],
                              capture_output=True, text=True, timeout=5).stdout.strip()
         names.append(out.splitlines()[0] if out else "?")
     except Exception:
         names.append("?")
+    if WINDOWS:
+        card = intel_card_from_server(max_age=3600)
+        return " + ".join(names + [card[1] if card else "?"])
     try:
-        r = subprocess.run(["xpu-smi", "discovery", "-d", "0", "-j"], capture_output=True, text=True, timeout=5)
+        r = _run(["xpu-smi", "discovery", "-d", "0", "-j"], capture_output=True, text=True, timeout=5)
         names.append(json.loads(r.stdout).get("device_name", "?"))
     except Exception:
         names.append("?")
@@ -755,10 +815,10 @@ class SplitCalibrator(QThread):
             if self.isInterruptionRequested():
                 break
             self.progress.emit(f"Calibrating {n}/{len(self.shares)}: {share:.0%} of the layers on the NVIDIA card...")
-            cmd = [self.bench, "-m", self.model, "-dev", "CUDA0/SYCL0", "-ngl", "99", "-fa", "1",
+            cmd = [self.bench, "-m", self.model, "-dev", f"CUDA0/{INTEL_CARD['dev']}", "-ngl", "99", "-fa", "1",
                    "-ts", f"{share:.2f}/{1 - share:.2f}", "-p", "0", "-n", "64", "-r", "2", "-o", "json"]
             try:
-                r = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=900)
+                r = _run(cmd, env=self.env, capture_output=True, text=True, timeout=900)
                 rows = json.loads(r.stdout) if r.returncode == 0 else []
                 results[share] = max((row.get("avg_ts", 0) for row in rows), default=0) or None
             except Exception:
@@ -1443,7 +1503,7 @@ class GenerateWorkerDialog(QDialog):
             os.path.dirname(os.path.abspath(__file__)), "workers", "llama-worker.py"
         )
         try:
-            with open(template_path, "r") as f:
+            with open(template_path, "r", encoding="utf-8") as f:
                 content = f.read()
         except OSError as e:
             QMessageBox.critical(self, "Error", f"Could not read template:\n{e}")
@@ -1477,7 +1537,7 @@ class GenerateWorkerDialog(QDialog):
             return
 
         try:
-            with open(path, "w", newline="\n") as f:
+            with open(path, "w", newline="\n", encoding="utf-8") as f:
                 f.write(content)
             if target_os != "Windows":
                 os.chmod(path, 0o755)
@@ -1528,7 +1588,7 @@ class SSHDeployThread(QThread):
     def _run_cmd(self, cmd, description):
         self.log_line.emit(f"  $ {' '.join(cmd)}")
         try:
-            result = subprocess.run(
+            result = _run(
                 cmd, capture_output=True, text=True, timeout=30,
             )
             if result.stdout.strip():
@@ -1564,7 +1624,7 @@ class SSHDeployThread(QThread):
             # Step 2: Read template and substitute ports
             self.log_line.emit("[2/6] Preparing worker script...")
             try:
-                with open(self._template_path, "r") as f:
+                with open(self._template_path, "r", encoding="utf-8") as f:
                     content = f.read()
             except OSError as e:
                 self.finished_signal.emit(False, f"Cannot read template: {e}")
@@ -1589,7 +1649,7 @@ class SSHDeployThread(QThread):
             # Step 3: Write to temp file
             suffix = ".cmd" if remote_os == "Windows" else ".py"
             tmp = tempfile.NamedTemporaryFile(
-                mode="w", suffix=suffix, delete=False, newline="\n",
+                mode="w", suffix=suffix, delete=False, newline="\n", encoding="utf-8",
             )
             tmp.write(content)
             tmp.close()
@@ -1719,7 +1779,7 @@ class DeploySSHDialog(QDialog):
         # Log area
         self.log_area = QTextEdit()
         self.log_area.setReadOnly(True)
-        self.log_area.setFont(QFont("Monospace", 9))
+        self.log_area.setFont(QFont(MONO_FONT, 9))
         self.log_area.setStyleSheet(
             "QTextEdit { background-color: #1e1e1e; color: #dcdcdc; }"
         )
@@ -1763,7 +1823,7 @@ class DeploySSHDialog(QDialog):
         cmd += [f"{username}@{host}", "echo", "ok"]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            result = _run(cmd, capture_output=True, text=True, timeout=15)
             if result.returncode == 0 and "ok" in result.stdout:
                 self.log_area.append("  Connection successful!")
             else:
@@ -1871,12 +1931,12 @@ class HelpWindow(QDialog):
 
         self.text_view = QTextEdit()
         self.text_view.setReadOnly(True)
-        self.text_view.setFont(QFont("Monospace", 10))
+        self.text_view.setFont(QFont(MONO_FONT, 10))
 
         # Load README.md from the same directory as the script
         readme_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
         try:
-            with open(readme_path, "r") as f:
+            with open(readme_path, "r", encoding="utf-8") as f:
                 content = f.read()
             self.text_view.setMarkdown(content)
         except OSError:
@@ -2027,7 +2087,7 @@ class LauncherWindow(QMainWindow):
 
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setFont(QFont("Monospace", 9))
+        self.log_view.setFont(QFont(MONO_FONT, 9))
         self.log_view.setStyleSheet(
             "QTextEdit { background-color: #1e1e1e; color: #dcdcdc; }"
         )
@@ -2576,7 +2636,7 @@ class LauncherWindow(QMainWindow):
             return
         name = self.model_combo.currentText()
         model_gb = self._model_file_size_gb()
-        bench = os.path.join(os.path.dirname(self._llama_server_path), "llama-bench")
+        bench = os.path.join(os.path.dirname(self._llama_server_path), "llama-bench" + EXE)
         if not model_gb:
             QMessageBox.information(self, "Calibrate GPU Split", "Select a model first.")
             return
@@ -2588,7 +2648,7 @@ class LauncherWindow(QMainWindow):
                 return
             self._on_stop()
         try:
-            out = subprocess.run(["nvidia-smi", "--id=" + str(self._llm_idx), "--query-gpu=memory.free",
+            out = _run(["nvidia-smi", "--id=" + str(self._llm_idx), "--query-gpu=memory.free",
                                   "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
             cuda_free = int(out.strip().splitlines()[0]) / 1024
         except Exception:
@@ -2640,7 +2700,7 @@ class LauncherWindow(QMainWindow):
             return None
         need = model_gb + self._kv_gb(model_gb, ctx)
         try:
-            out = subprocess.run(["nvidia-smi", "--id=" + str(self._llm_idx), "--query-gpu=memory.free",
+            out = _run(["nvidia-smi", "--id=" + str(self._llm_idx), "--query-gpu=memory.free",
                                   "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
             cuda_free = int(out.strip().splitlines()[0]) / 1024
         except Exception:
@@ -3059,7 +3119,7 @@ class LauncherWindow(QMainWindow):
             if self._gpu_layout == "mixed":
                 env["CUDA_VISIBLE_DEVICES"] = self._llm_idx
                 if not rpc_addrs:          # with remote RPC workers llama.cpp keeps choosing the devices itself
-                    cmd += ["-dev", "CUDA0,SYCL0" if mode == MODE_SHARED else "CUDA0"]
+                    cmd += ["-dev", f"CUDA0,{INTEL_CARD['dev']}" if mode == MODE_SHARED else "CUDA0"]
                     split = self._shared_split(ctx_size) if mode == MODE_SHARED else None
                     if split:              # the whole model on the two cards, in the measured best proportion
                         cmd[cmd.index("-ngl") + 1] = "999"
@@ -3076,8 +3136,8 @@ class LauncherWindow(QMainWindow):
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                preexec_fn=os.setsid,
                 env=env,
+                **(_NO_WINDOW if WINDOWS else {"preexec_fn": os.setsid}),
             )
         except FileNotFoundError:
             self.status_label.setText(
@@ -3153,9 +3213,17 @@ class LauncherWindow(QMainWindow):
         if not _GPU_USER_PINNED:
             self._llm_idx = llm_cuda_index(self._config)
             env = dict(self._server_env, CUDA_VISIBLE_DEVICES=self._llm_idx or "")
-            devices = server_devices(self._llama_server_path, env) if self._llama_server_found else []
+            if WINDOWS:
+                self._server_env.setdefault("ZES_ENABLE_SYSMAN", "1")   # the SYCL backend reports free VRAM only with it
+                env = dict(self._server_env, CUDA_VISIBLE_DEVICES=self._llm_idx or "")
+            found = server_devices(self._llama_server_path, env) if self._llama_server_found else []
+            devices = [d[0] for d in found]
+            intel = [d for d in found if d[0].startswith("SYCL")]
+            if intel:                      # the card with the most memory: an integrated Intel GPU is listed too
+                card = max(intel, key=lambda d: d[2])
+                INTEL_CARD.update(dev=card[0], server=self._llama_server_path, env=env, read=card, at=time.monotonic())
             others = [i for i, _bus in nvidia_cards() if i != self._llm_idx]
-            if self._llm_idx is not None and "CUDA0" in devices and any(d.startswith("SYCL") for d in devices):
+            if self._llm_idx is not None and "CUDA0" in devices and intel:
                 self._gpu_layout = "mixed"
             elif self._llm_idx is not None and others:
                 self._gpu_layout, self._render_idx = "nvidia2", others[0]
@@ -3225,6 +3293,13 @@ class LauncherWindow(QMainWindow):
         """Kill server process without touching UI state."""
         self._stop_monitor()
         self._stop_log_reader()
+        if self.server_proc and WINDOWS:
+            self.server_proc.kill()        # no signals on Windows: this is TerminateProcess
+            try:
+                self.server_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            self.server_proc = None
         if self.server_proc:
             try:
                 pgid = os.getpgid(self.server_proc.pid)
@@ -3366,8 +3441,19 @@ class LauncherWindow(QMainWindow):
 
         # Then kill any remaining llama-server processes
         killed = 0
+        if WINDOWS:
+            for proc in psutil.process_iter(["name"]):
+                if (proc.info["name"] or "").lower() == "llama-server.exe":
+                    try:
+                        proc.kill()
+                        killed += 1
+                    except psutil.Error:
+                        pass
+            self.status_label.setText(f"Killed {killed} llama-server process(es)." if killed
+                                      else "No llama-server processes found.")
+            return
         try:
-            result = subprocess.run(
+            result = _run(
                 ["pgrep", "-f", "llama-server"],
                 capture_output=True, text=True,
             )
@@ -3383,7 +3469,7 @@ class LauncherWindow(QMainWindow):
                     pass
         except FileNotFoundError:
             # pgrep not available, try killall
-            subprocess.run(
+            _run(
                 ["killall", "-9", "llama-server"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
