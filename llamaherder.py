@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Llama Cluster Launcher — PyQt5 GUI for llama.cpp RPC cluster inference."""
 
+import base64
 import hashlib
 import http.client
 import json
@@ -33,9 +34,9 @@ _GPU_USER_PINNED = "CUDA_VISIBLE_DEVICES" in os.environ
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 MODE_LLM, MODE_SHARED = "llm", "shared"     # the LLM card only / the LLM card plus the renderer's card
 
-from PyQt5.QtCore import QEasingCurve, QEvent, Qt, QThread, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QBuffer, QEasingCurve, QEvent, Qt, QThread, QTimer, QVariantAnimation, pyqtSignal, QSize
 from PyQt5.QtGui import (
-    QColor, QFont, QIcon, QPainter, QPalette, QPixmap, QTextCharFormat, QTextCursor, QTextDocument,
+    QColor, QFont, QIcon, QImage, QImageReader, QPainter, QPalette, QPixmap, QTextCharFormat, QTextCursor, QTextDocument,
 )
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtWidgets import (
@@ -230,6 +231,65 @@ _SAMPLER_FLAGS = {
 # Note: cache_prompt and penalize_nl are handled specially in _on_launch
 # since they use --no-cache-prompt (negated) and have no standalone CLI flag
 
+# What turns a sampler off. Sent for fields switched off in a profile that goes with a chat message: leaving them out
+# would bring back the values the server was launched with.
+_SAMPLER_OFF = {
+    "top_k": 0, "top_p": 1.0, "min_p": 0.0, "typical_p": 1.0, "dynatemp_range": 0.0, "top_n_sigma": -1.0,
+    "repeat_penalty": 1.0, "frequency_penalty": 0.0, "presence_penalty": 0.0, "dry_multiplier": 0.0,
+    "xtc_probability": 0.0, "mirostat": 0, "seed": -1, "n_predict": -1, "ignore_eos": False,
+}
+
+
+def sampler_request(profile, n_ctx):
+    """A sampler profile as fields of a completion request. The chat template is not among them: it is set at launch."""
+    enabled = profile.get("_enabled", {})
+    body = {}
+    for key in _SAMPLER_FLAGS:
+        value = profile.get(key, _DEFAULT_SAMPLER_PROFILE.get(key))
+        if not enabled.get(key, True):
+            if key in _SAMPLER_OFF:
+                body[key] = _SAMPLER_OFF[key]
+        elif key == "samplers":
+            names = [n.strip() for n in str(value or "").split(";") if n.strip()]
+            if names:
+                body[key] = names
+        elif key in _LAST_N_KEYS and isinstance(value, (int, float)) and value < 0:
+            body[key] = n_ctx                       # -1 means the whole context, which the server does not accept
+        elif isinstance(value, (int, float)):       # not what somebody left empty or mistyped
+            body[key] = value
+    if enabled.get("cache_prompt", True):
+        body["cache_prompt"] = bool(profile.get("cache_prompt", True))
+    stop = [line.strip() for line in str(profile.get("stop") or "").splitlines() if line.strip()]
+    if stop and enabled.get("stop", True):
+        body["stop"] = stop
+    grammar, schema = str(profile.get("grammar") or "").strip(), str(profile.get("json_schema") or "").strip()
+    if grammar and enabled.get("grammar", True):
+        body["grammar"] = grammar
+    elif schema and enabled.get("json_schema", True):
+        try:
+            body["json_schema"] = json.loads(schema)
+        except ValueError:
+            raise ChatError("The JSON schema in this prompt's sampler profile is not valid JSON.")
+    return body
+
+
+def tie_prompts(config):
+    """Give every system prompt without a sampler profile its own one, named after it and starting as Default.
+    True when something changed."""
+    profiles = config.setdefault("sampler_profiles", {"Default": dict(_DEFAULT_SAMPLER_PROFILE)})
+    changed = False
+    for prompt in config.get("system_prompts") or []:
+        if prompt.get("sampler") in profiles:
+            continue
+        name, n = prompt["name"], 2
+        while name in profiles or name.lower() == "default":
+            name, n = f"{prompt['name']} {n}", n + 1
+        profiles[name] = dict(profiles.get("Default", _DEFAULT_SAMPLER_PROFILE))
+        prompt["sampler"] = name
+        changed = True
+    return changed
+
+
 # Fields that are multiline text areas
 _MULTILINE_FIELDS = {"stop", "grammar", "json_schema"}
 
@@ -285,6 +345,8 @@ def _load_config():
         if key not in config:
             config[key] = default_val if not isinstance(default_val, list) else list(default_val)
 
+    if tie_prompts(config):
+        _save_config(config)
     return config
 
 
@@ -725,6 +787,23 @@ def model_family(name):
     return (m.group(0) if m else re.sub(r"[-_.](UD-)?(I?Q\d\w*|B?F(16|32))$", "", base, flags=re.I)).lower()
 
 
+def find_mmproj(model_path):
+    """The vision file (mmproj) lying next to a model, found by name: mmproj-<model name>.gguf. None without one."""
+    folder, name = os.path.split(model_path)
+    try:
+        names = sorted(f for f in os.listdir(folder) if is_mmproj(f))
+    except OSError:
+        return None
+    for f in names:
+        if model_family(re.sub(r"[-_.]?mmproj[-_.]?", "", f, flags=re.I)) == model_family(name):
+            return os.path.join(folder, f)
+    return None
+
+
+def is_mmproj(name):
+    return "mmproj" in name.lower() and name.lower().endswith(".gguf")
+
+
 def gguf_total_bytes(path):
     """Bytes of a GGUF model, every shard of a split one (name-00001-of-00003.gguf) counted."""
     m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", path)
@@ -1027,8 +1106,10 @@ class OptionsDialog(QDialog):
 class SamplerDialog(QDialog):
     """Tabbed dialog for sampler settings with profile CRUD and model associations."""
 
-    def __init__(self, config, model_list=None, parent=None):
+    def __init__(self, config, model_list=None, parent=None, profile=None):
+        """profile: the one to open for editing; the profile used for launching then stays as it is."""
         super().__init__(parent)
+        self._editing = profile
         self.setWindowTitle("Sampler Settings")
         self.setMinimumSize(540, 600)
         self.config = dict(config)
@@ -1158,6 +1239,8 @@ class SamplerDialog(QDialog):
         self._populate_fields(self.config["active_sampler_profile"])
         self._populate_assoc_table()
         self._update_default_protection()
+        if profile:
+            self.profile_combo.setCurrentText(profile)
 
     # ── Profile combo helpers ──
 
@@ -1314,6 +1397,9 @@ class SamplerDialog(QDialog):
         for model, prof in list(model_map.items()):
             if prof == old_name:
                 model_map[model] = new_name
+        for prompt in self.config.get("system_prompts") or []:
+            if prompt.get("sampler") == old_name:
+                prompt["sampler"] = new_name
         if self.config.get("active_sampler_profile") == old_name:
             self.config["active_sampler_profile"] = new_name
         self._refresh_profile_combo()
@@ -1326,13 +1412,17 @@ class SamplerDialog(QDialog):
             QMessageBox.warning(self, "Protected",
                                 "The Default profile cannot be deleted.")
             return
+        users = [p["name"] for p in self.config.get("system_prompts") or [] if p.get("sampler") == name]
         reply = QMessageBox.question(
             self, "Delete Profile",
-            f"Delete profile '{name}'?",
+            f"Delete profile '{name}'?" + (f"\nThese system prompts go back to Default: {', '.join(users)}" if users else ""),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
+        for prompt in self.config.get("system_prompts") or []:
+            if prompt.get("sampler") == name:
+                prompt["sampler"] = "Default"
         del self.config["sampler_profiles"][name]
         # Clean up model associations pointing to this profile
         model_map = self.config.get("model_profile_map", {})
@@ -1386,7 +1476,8 @@ class SamplerDialog(QDialog):
         # Auto-save current edits if not Default
         if name != "Default":
             self.config["sampler_profiles"][name] = self._read_fields()
-        self.config["active_sampler_profile"] = name
+        if not self._editing:
+            self.config["active_sampler_profile"] = name
         self.accept()
 
 
@@ -1912,7 +2003,41 @@ CHATS_DIR = os.path.join(CONFIG_DIR, "chats")
 def new_chat_data(system=""):
     now = time.time()
     return {"id": time.strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex(), "title": "", "created": now, "updated": now,
-            "system": system, "notes": "", "summary": "", "summarized": 0, "messages": []}
+            "system": system, "prompt": "", "sampler": "", "notes": "", "summary": "", "summarized": 0, "messages": []}
+
+
+# ── Images in chats ──
+# A message lists its images by file name; the files are in a folder named after the chat.
+
+IMAGE_MAX_SIDE = 1600       # larger ones are scaled down: enough to read a screenshot, about 1,500 tokens
+
+
+def image_folder(chat):
+    return os.path.join(CHATS_DIR, chat["id"])
+
+
+def store_image(image, folder):
+    """Write a QImage and return its file name. PNG, or JPEG when that would be large (photos)."""
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    for kind, quality in (("PNG", -1), ("JPEG", 90)):
+        buffer = QBuffer()
+        buffer.open(QBuffer.WriteOnly)
+        if kind == "JPEG" and image.hasAlphaChannel():
+            break
+        image.save(buffer, kind, quality)
+        data = bytes(buffer.data())
+        if len(data) < 1_500_000:
+            break
+    name = hashlib.sha256(data).hexdigest()[:16] + (".png" if data[:4] == b"\x89PNG" else ".jpg")
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(data)
+    return name
+
+
+def image_tokens(path):
+    """Roughly what an image takes of the context: one token per 28 x 28 pixels, what common vision models use at most."""
+    size = QImageReader(path).size()
+    return size.width() * size.height() // 784 + 16 if size.isValid() else 0
 
 
 def load_chats():
@@ -1932,7 +2057,9 @@ def load_chats():
                 data = json.load(f)
             chat = dict(new_chat_data(), **data)
             chat["id"] = name[:-5]
-            chat["messages"] = [{"role": m["role"], "content": m["content"]} for m in chat["messages"]]
+            chat["messages"] = [dict({"role": m["role"], "content": m["content"]},
+                                     **({"images": [os.path.basename(i) for i in m["images"]]} if m.get("images") else {}))
+                                for m in chat["messages"]]
             chat["summarized"] = max(0, min(int(chat["summarized"]), len(chat["messages"])))
             chat["_mtime"] = mtime
             chats.append(chat)
@@ -1947,7 +2074,10 @@ def save_chat(chat):
     os.makedirs(CHATS_DIR, mode=0o700, exist_ok=True)
     path = os.path.join(CHATS_DIR, chat["id"] + ".json")
     if os.path.exists(path) and os.stat(path).st_mtime_ns != chat.get("_mtime"):
+        images = image_folder(chat)
         chat["id"] = new_chat_data()["id"]
+        if os.path.isdir(images):
+            shutil.copytree(images, image_folder(chat))
         chat["title"] += " (copy)"
         path = os.path.join(CHATS_DIR, chat["id"] + ".json")
     fd, tmp = tempfile.mkstemp(dir=CHATS_DIR, suffix=".tmp")
@@ -1966,7 +2096,7 @@ class ChatError(Exception):
 
 
 class ChatThread(QThread):
-    """Gets one reply from the llama-server. Sampling is left to the server's own settings.
+    """Gets one reply from the llama-server, sampled with the given profile, or without one as the server was launched.
 
     A conversation that fills FULL of the context is condensed until its newest messages take KEEP of it: the model
     folds the older ones into the running summary. That happens after a reply, or before one when it is needed at once
@@ -1981,12 +2111,14 @@ class ChatThread(QThread):
     condensed = pyqtSignal(str, int)        # new summary, messages it now covers from the start of the chat
     done = pyqtSignal(str)                  # error, "" when fine
 
-    def __init__(self, port, chat, parent=None):
+    def __init__(self, port, chat, profile=None, parent=None):
         super().__init__(parent)
-        self._port = port
+        self._port, self._profile = port, profile
         self._system, self._notes, self._summary = chat["system"].strip(), chat["notes"].strip(), chat["summary"].strip()
         self._covered = chat["summarized"]
         self._live = list(chat["messages"][self._covered:])
+        self._images = image_folder(chat)
+        self._sees = False                  # whether the model takes images
         self._conn = None
         self._stopped = False
         self._counts = {}
@@ -2006,8 +2138,13 @@ class ChatThread(QThread):
         try:
             props = json.loads(self._open("GET", "/props").read())
             self._n_ctx = int(props["default_generation_settings"]["n_ctx"])
+            self._sees = bool((props.get("modalities") or {}).get("vision"))
+            if self._live[-1].get("images") and not self._sees:
+                raise ChatError("The running model can't see images. Launch one that can, with its mmproj file next to "
+                                "it in the model folder (see the README), or remove the image.")
+            sampling = sampler_request(self._profile, self._n_ctx) if self._profile else {}
             self._condense()
-            reply, timings = self._generate(self._head() + self._live, self.token.emit)
+            reply, timings = self._generate(self._head() + [self._sent(m) for m in self._live], self.token.emit, sampling)
             if not self._stopped:
                 self.replied.emit(timings)
                 if reply:
@@ -2041,7 +2178,28 @@ class ChatThread(QThread):
         return self._counts[text]
 
     def _size(self, messages):
-        return sum(self._tokens(m["content"]) + 8 for m in messages)    # 8: the template's own tokens, roughly
+        images = sum(image_tokens(os.path.join(self._images, i)) for m in messages for i in m.get("images", ())) \
+            if self._sees else 0
+        return images + sum(self._tokens(m["content"]) + 8 for m in messages)   # 8: the template's own tokens, roughly
+
+    def _sent(self, message):
+        """A message as the server takes it, its images included when the model can see them."""
+        images = message.get("images")
+        if not images:
+            return {"role": message["role"], "content": message["content"]}
+        parts = []
+        for name in images:
+            try:
+                with open(os.path.join(self._images, name), "rb") as f:
+                    data = base64.b64encode(f.read()).decode() if self._sees else None
+            except OSError:
+                data = None
+            parts.append({"type": "image_url", "image_url": {
+                "url": f"data:image/{'png' if name.endswith('.png') else 'jpeg'};base64,{data}"}} if data
+                else {"type": "text", "text": "[an image that is not available now]\n"})
+        if message["content"]:
+            parts.append({"type": "text", "text": message["content"]})
+        return {"role": message["role"], "content": parts}
 
     def _condense(self):
         if self._size(self._head() + self._live) <= self._n_ctx * self.FULL:
@@ -2076,6 +2234,8 @@ class ChatThread(QThread):
             if size > budget // len(messages) and size > self._n_ctx // 8:     # one huge message: keep its start and end
                 half = int(len(text) * (budget / len(messages)) / size / 2)
                 text = text[:half] + "\n[...]\n" + text[-half:]
+            if m.get("images"):             # the summary keeps what was said about them
+                text = f"[showed {len(m['images'])} image(s)] {text}"
             lines.append(("USER: " if m["role"] == "user" else "ASSISTANT: ") + text)
         ask = ("Below is the older part of a conversation or story between USER and ASSISTANT. Write a summary that "
                "replaces it, so the conversation can go on without it.\n"
@@ -2087,6 +2247,7 @@ class ChatThread(QThread):
         ask += "CONVERSATION:\n" + "\n\n".join(lines) + "\n\nWrite the summary now."
         text, _timings = self._generate([{"role": "user", "content": ask}], None, {
             "max_tokens": limit * 2, "temperature": 0.3, "repeat_penalty": 1.0, "dry_multiplier": 0.0,
+            "xtc_probability": 0.0,
             "chat_template_kwargs": {"enable_thinking": False}})
         if not text.strip() and not self._stopped:
             raise ChatError("The older messages could not be summarized, so nothing was changed. Try again, or launch "
@@ -2152,9 +2313,29 @@ class ChatThread(QThread):
 
 
 class ChatInput(QPlainTextEdit):
-    """Message box: Enter sends, Shift+Enter starts a new line."""
+    """Message box: Enter sends, Shift+Enter starts a new line. Images can be dropped or pasted into it."""
 
     submitted = pyqtSignal()
+    images = pyqtSignal(list)               # QImages, or paths of files
+
+    @staticmethod
+    def _image_files(mime):
+        known = {bytes(f).decode() for f in QImageReader.supportedImageFormats()}
+        paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
+        return [p for p in paths if os.path.splitext(p)[1][1:].lower() in known]
+
+    def canInsertFromMimeData(self, mime):
+        return mime.hasImage() or bool(self._image_files(mime)) or super().canInsertFromMimeData(mime)
+
+    def insertFromMimeData(self, mime):
+        """Called for both paste and drop."""
+        files = self._image_files(mime)
+        if files:
+            self.images.emit(files)
+        elif mime.hasImage() and not mime.text().strip():   # with text it is e.g. a table cell copied as both
+            self.images.emit([QImage(mime.imageData())])
+        else:
+            super().insertFromMimeData(mime)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.modifiers() & Qt.ShiftModifier:
@@ -2166,9 +2347,10 @@ class ChatInput(QPlainTextEdit):
 class PromptsDialog(QDialog):
     """Add, edit, copy and delete the saved system prompts of one model family and those for every model.
 
-    Works on a copy: read .prompts after it was accepted. A prompt is {"name", "text", "family"}; family "" = every model."""
+    Works on a copy: read .prompts after it was accepted. A prompt is {"name", "text", "family", "sampler"}; family ""
+    = every model, sampler = its sampler profile, "" = give it a new one of its own (see tie_prompts)."""
 
-    def __init__(self, prompts, family, current_text="", parent=None):
+    def __init__(self, prompts, family, current=None, profiles=(), parent=None):
         super().__init__(parent)
         self.setWindowTitle("System Prompts")
         self.resize(760, 480)
@@ -2208,6 +2390,15 @@ class PromptsDialog(QDialog):
         self.all_check.setToolTip(f"Off: only with {family or 'this model'}, in any version or quantization")
         self.all_check.clicked.connect(self._edited)
         form.addWidget(self.all_check)
+        sampler_row = QHBoxLayout()
+        sampler_row.addWidget(QLabel("Sampler profile:"))
+        self.sampler_combo = QComboBox()
+        self.sampler_combo.addItem("Its own, starting from Default", "")
+        for name in profiles:
+            self.sampler_combo.addItem(name, name)
+        self.sampler_combo.activated.connect(self._edited)
+        sampler_row.addWidget(self.sampler_combo, 1)
+        form.addLayout(sampler_row)
         body.addWidget(self.editor, 2)
         layout.addLayout(body, 1)
 
@@ -2215,7 +2406,7 @@ class PromptsDialog(QDialog):
         box.accepted.connect(self._save)
         box.rejected.connect(self.reject)
         layout.addWidget(box)
-        self._fill(next((p for p in self._visible() if p["text"] == current_text), None))
+        self._fill(next((p for p in self._visible() if p == current), None))
 
     def _visible(self):
         return [p for p in self.prompts if p["family"] in ("", self._family)]
@@ -2238,18 +2429,20 @@ class PromptsDialog(QDialog):
         self.editor.setEnabled(prompt is not None)
         for button in self.findChildren(QPushButton, "needs_prompt"):
             button.setEnabled(prompt is not None)
-        prompt = prompt or {"name": "", "text": "", "family": ""}
+        prompt = prompt or {"name": "", "text": "", "family": "", "sampler": ""}
         self.text_edit.blockSignals(True)
         self.name_edit.setText(prompt["name"])
         self.text_edit.setPlainText(prompt["text"])
         self.all_check.setChecked(not prompt["family"])
+        self.sampler_combo.setCurrentIndex(max(0, self.sampler_combo.findData(prompt.get("sampler", ""))))
         self.text_edit.blockSignals(False)
 
     def _edited(self, *_):
         prompt = self._current()
         if prompt:
             prompt.update(name=self.name_edit.text(), text=self.text_edit.toPlainText(),
-                          family="" if self.all_check.isChecked() else self._family)
+                          family="" if self.all_check.isChecked() else self._family,
+                          sampler=self.sampler_combo.currentData())
             self.list.currentItem().setText(prompt["name"] or "(no name)")
 
     def _add(self, prompt):
@@ -2259,11 +2452,11 @@ class PromptsDialog(QDialog):
         self.name_edit.selectAll()
 
     def _new(self):
-        self._add({"name": "New prompt", "text": "", "family": self._family})
+        self._add({"name": "New prompt", "text": "", "family": self._family, "sampler": ""})
 
     def _copy(self):
         prompt = self._current()
-        self._add(dict(prompt, name=prompt["name"] + " (copy)"))
+        self._add(dict(prompt, name=prompt["name"] + " (copy)", sampler=""))
 
     def _delete(self):
         prompt = self._current()
@@ -2282,6 +2475,7 @@ class ChatPanel(QWidget):
     """Saved conversations with the model the local llama-server is running."""
 
     reply_started = pyqtSignal()
+    edit_sampler = pyqtSignal(str)          # name of the profile to edit
 
     def __init__(self, get_port, recall, remember, header, parent=None):
         """recall(key) / remember(key, value) read and write the config."""
@@ -2331,6 +2525,9 @@ class ChatPanel(QWidget):
         self.prompt_btn = QPushButton("Edit Prompts...")
         self.prompt_btn.clicked.connect(self._edit_prompts)
         prompt_row.addWidget(self.prompt_btn)
+        self.sampler_btn = QPushButton("Edit Sampler...")
+        self.sampler_btn.clicked.connect(lambda: self.edit_sampler.emit(self.chat["sampler"]))
+        prompt_row.addWidget(self.sampler_btn)
         layout.addLayout(prompt_row)
 
         self.memory = QWidget()
@@ -2361,14 +2558,28 @@ class ChatPanel(QWidget):
         layout.addWidget(self.status)
 
         lower = QWidget()
-        row = QHBoxLayout(lower)
-        row.setContentsMargins(9, 0, 9, 9)
+        lower_layout = QVBoxLayout(lower)
+        lower_layout.setContentsMargins(9, 0, 9, 9)
+        self._attached = []                 # QImages to go with the next message
+        self.thumbs = QWidget()
+        self.thumb_row = QHBoxLayout(self.thumbs)
+        self.thumb_row.setContentsMargins(0, 0, 0, 0)
+        self.thumb_row.setAlignment(Qt.AlignLeft)
+        self.thumbs.setVisible(False)
+        lower_layout.addWidget(self.thumbs)
+        row = QHBoxLayout()
+        lower_layout.addLayout(row, 1)
         self.input = ChatInput()
         self.input.setFont(QFont("sans-serif", 11))
         self.input.setMinimumHeight(56)
-        self.input.setPlaceholderText("Message (Enter sends, Shift+Enter for a new line)")
+        self.input.setPlaceholderText("Message (Enter sends, Shift+Enter for a new line). Drop or paste images here")
+        self.input.images.connect(self.attach)
         self.input.submitted.connect(self.send)
         row.addWidget(self.input, 1)
+        self.image_btn = QPushButton("Image...")
+        self.image_btn.setFixedSize(72, 56)
+        self.image_btn.clicked.connect(self._pick_images)
+        row.addWidget(self.image_btn, 0, Qt.AlignBottom)
         self.send_btn = QPushButton("Send")
         self.send_btn.setFixedSize(72, 56)
         self.send_btn.clicked.connect(self._send_or_stop)
@@ -2430,9 +2641,9 @@ class ChatPanel(QWidget):
             if i and i == chat["summarized"]:
                 self._write("\n\n\u2014 the messages above reach the model as the summary (see Memory) \u2014", "#888")
             self._heading(*(("You", "#3498db") if m["role"] == "user" else ("Model", "#2ecc71")))
-            self._write(m["content"])
+            self._write_message(m)
         if chat["messages"] and chat["messages"][-1]["role"] == "user":     # closed before the reply came
-            self.input.setPlainText(chat["messages"].pop()["content"])
+            self._take_back()
         self._say("")
         self._remember("last_chat", chat["id"])
         self._fill_picker()
@@ -2459,6 +2670,7 @@ class ChatPanel(QWidget):
             return
         self._save_timer.stop()
         try:
+            shutil.rmtree(image_folder(self.chat), ignore_errors=True)
             os.unlink(os.path.join(CHATS_DIR, self.chat["id"] + ".json"))
         except FileNotFoundError:
             pass
@@ -2489,41 +2701,68 @@ class ChatPanel(QWidget):
         before = self._default_prompt()
         self._family = family
         if not self.chat["messages"] and self.chat["system"] == before:     # an untouched new chat follows the model
-            self._set_system(self._default_prompt())
+            self.system_edit.setPlainText(self._default_prompt())
         self._fill_prompts()
 
     def _fill_prompts(self):
+        """List the prompts and find the chat's own among them by its text (by name too when two have the same text)."""
         self.prompt_combo.clear()
-        self.prompt_combo.addItem("None", "")
+        self.prompt_combo.addItem("None", {"name": "", "text": "", "sampler": ""})
         for p in self._prompts():
             if p["family"] in ("", self._family):
-                self.prompt_combo.addItem(p["name"], p["text"])
-        i = self.prompt_combo.findData(self.chat["system"], flags=Qt.MatchExactly | Qt.MatchCaseSensitive)
-        if i < 0:
-            self.prompt_combo.addItem("Custom (this chat only)", self.chat["system"])
+                self.prompt_combo.addItem(p["name"], p)
+        same = [i for i in range(self.prompt_combo.count()) if self.prompt_combo.itemData(i)["text"] == self.chat["system"]]
+        if same:
+            i = next((i for i in same if self.prompt_combo.itemData(i)["name"] == self.chat["prompt"]), same[0])
+            prompt = self.prompt_combo.itemData(i)
+            self.chat.update(prompt=prompt["name"], sampler=prompt.get("sampler", ""))
+        else:                               # changed for this chat: it keeps the sampler profile it had
+            self.prompt_combo.addItem("Custom (this chat only)", dict(self.chat, text=self.chat["system"], name=self.chat["prompt"]))
             i = self.prompt_combo.count() - 1
         self.prompt_combo.setCurrentIndex(i)
+        sampler = self.chat["sampler"]
+        self.sampler_btn.setEnabled(bool(self._profile()) and not self._thread)
+        self.sampler_btn.setToolTip(f"Sampler profile of this prompt: {sampler}" if self._profile()
+                                    else "Without a saved prompt the chat uses the settings the model was launched with")
 
-    def _set_system(self, text):
-        if text != self.chat["system"]:
-            self.system_edit.setPlainText(text)         # saves the chat through _memory_edited
+    def _profile(self):
+        """The sampler profile that goes with the chat's prompt; None = what the server was launched with."""
+        return (self._recall("sampler_profiles") or {}).get(self.chat["sampler"]) if self.chat["sampler"] else None
+
+    def _use_prompt(self, prompt):
+        self._remember("last_system_prompt", dict(self._recall("last_system_prompt") or {}, **{self._family: prompt["text"]}))
+        self.chat.update(prompt=prompt["name"], sampler=prompt.get("sampler", ""))
+        if prompt["text"] != self.chat["system"]:
+            self.system_edit.setPlainText(prompt["text"])   # saves the chat through _memory_edited
+        else:
+            self._save_timer.start()
 
     def _pick_prompt(self, _index):
-        text = self.prompt_combo.currentData()
-        self._remember("last_system_prompt", dict(self._recall("last_system_prompt") or {}, **{self._family: text}))
-        self._set_system(text)
+        self._use_prompt(self.prompt_combo.currentData())
         self._fill_prompts()
 
     def _edit_prompts(self):
-        old = self.chat["system"]
-        dialog = PromptsDialog(self._prompts(), self._family, old, self)
+        dialog = PromptsDialog(self._prompts(), self._family, self.prompt_combo.currentData(),
+                               list(self._recall("sampler_profiles") or {}), self)
         if dialog.exec_() != QDialog.Accepted:
             return
-        self._remember("system_prompts", dialog.prompts)
+        config = {"system_prompts": dialog.prompts, "sampler_profiles": dict(self._recall("sampler_profiles") or {})}
+        tie_prompts(config)
+        # A deleted prompt takes its profile along if that was never changed and nothing else uses it.
+        profiles = config["sampler_profiles"]
+        in_use = {p["sampler"] for p in dialog.prompts} | set((self._recall("model_profile_map") or {}).values())
+        in_use |= {"Default", self._recall("active_sampler_profile")}
+        for name in {p.get("sampler") for p in self._prompts()} - in_use:
+            if profiles.get(name) == profiles.get("Default"):
+                profiles.pop(name, None)
+        self._remember("sampler_profiles", profiles)
+        self._remember("system_prompts", config["system_prompts"])
         if dialog.selected:                 # what was being edited is what this chat goes on with
-            self._remember("last_system_prompt", dict(self._recall("last_system_prompt") or {},
-                                                      **{self._family: dialog.selected["text"]}))
-            self._set_system(dialog.selected["text"])
+            self._use_prompt(dialog.selected)
+        self._fill_prompts()
+
+    def refresh(self):
+        """The config was changed elsewhere."""
         self._fill_prompts()
 
     def _show_memory(self):
@@ -2567,7 +2806,7 @@ class ChatPanel(QWidget):
 
     def _busy(self, busy):
         self.send_btn.setText("Stop" if busy else "Send")
-        for widget in (self.picker, self.prompt_combo, self.prompt_btn, self.new_btn, self.rename_btn, self.delete_btn, self.memory):
+        for widget in (self.picker, self.prompt_combo, self.prompt_btn, self.sampler_btn, self.new_btn, self.rename_btn, self.delete_btn, self.memory):
             widget.setEnabled(not busy)
 
     def _send_or_stop(self):
@@ -2576,24 +2815,97 @@ class ChatPanel(QWidget):
         else:
             self.send()
 
+    def _pick_images(self):
+        kinds = " ".join("*." + bytes(f).decode() for f in QImageReader.supportedImageFormats())
+        files, _ = QFileDialog.getOpenFileNames(self, "Add Images", "", f"Images ({kinds})")
+        self.attach(files)
+
+    def attach(self, images):
+        """Add images (QImages or file paths) to the message being written."""
+        failed = []
+        for image in images:
+            if isinstance(image, str):
+                reader = QImageReader(image)
+                reader.setAutoTransform(True)       # photos: turned the way they were taken
+                path, image = image, reader.read()
+                if image.isNull():
+                    failed.append(os.path.basename(path))
+            if not image.isNull():
+                if max(image.width(), image.height()) > IMAGE_MAX_SIDE:
+                    image = image.scaled(IMAGE_MAX_SIDE, IMAGE_MAX_SIDE, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                self._attached.append(image)
+        self._show_attached()
+        if failed:
+            self._say("Not a readable image: " + ", ".join(failed), error=True)
+
+    def _show_attached(self):
+        while self.thumb_row.count():
+            self.thumb_row.takeAt(0).widget().deleteLater()
+        for image in self._attached:
+            button = QPushButton()
+            button.setIcon(QIcon(QPixmap.fromImage(image.scaled(72, 54, Qt.KeepAspectRatio, Qt.SmoothTransformation))))
+            button.setIconSize(QSize(72, 54))
+            button.setFixedSize(82, 62)
+            button.setToolTip("Click to remove")
+            button.clicked.connect(lambda _checked, i=image: self._detach(i))
+            self.thumb_row.addWidget(button)
+        self.thumbs.setVisible(bool(self._attached))
+
+    def _detach(self, image):
+        self._attached = [i for i in self._attached if i is not image]
+        self._show_attached()
+
+    def _write_message(self, message):
+        """A message's images and text, below its heading."""
+        for name in message.get("images", ()):
+            image = QImage(os.path.join(image_folder(self.chat), name))
+            if image.isNull():
+                self._write("[image missing]\n", "#888")
+                continue
+            if image.width() > 360 or image.height() > 270:
+                image = image.scaled(360, 270, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            cursor = QTextCursor(self.view.document())
+            cursor.movePosition(QTextCursor.End)
+            cursor.insertImage(image)
+            self._write("\n")
+        self._write(message["content"])
+
+    def _take_back(self):
+        """Put the last message, which got no reply, back into the message box."""
+        message = self.chat["messages"].pop()
+        if not self.input.toPlainText():
+            self.input.setPlainText(message["content"])
+        images = [QImage(os.path.join(image_folder(self.chat), name)) for name in message.get("images", ())]
+        self._attached = [i for i in images if not i.isNull()] + self._attached
+        self._show_attached()
+
     def send(self):
         text = self.input.toPlainText().strip()
-        if not text or self._thread:
+        if not (text or self._attached) or self._thread:
+            return
+        message = {"role": "user", "content": text}
+        try:
+            if self._attached:
+                message["images"] = [store_image(i, image_folder(self.chat)) for i in self._attached]
+        except OSError as e:
+            self._say(f"The image could not be saved: {e}", error=True)
             return
         self.input.clear()
+        self._attached = []
+        self._show_attached()
         self._save_timer.stop()
-        self.chat["messages"].append({"role": "user", "content": text})
-        self.chat["title"] = self.chat["title"] or " ".join(text.split())[:48]
+        self.chat["messages"].append(message)
+        self.chat["title"] = self.chat["title"] or " ".join(text.split())[:48] or "Image"
         self.chat["updated"] = time.time()
         self._save()
         self._heading("You", "#3498db")
-        self._write(text)
+        self._write_message(message)
         self._heading("Model", "#2ecc71")
         self.view.verticalScrollBar().setValue(self.view.verticalScrollBar().maximum())
         self._reply, self._thinking = "", False
         self._say("Waiting for the model...")
         self._busy(True)
-        self._thread = ChatThread(self._get_port(), self.chat, self)
+        self._thread = ChatThread(self._get_port(), self.chat, self._profile(), self)
         self._thread.token.connect(self._on_token)
         self._thread.replied.connect(self._on_replied)
         self._thread.condensing.connect(lambda: self._say("The chat is filling the context: summarizing the older messages..."))
@@ -2636,9 +2948,7 @@ class ChatPanel(QWidget):
         self._thread = None
         self._keep_reply()                  # stopped or broken off: what arrived is kept
         if self.chat["messages"][-1]["role"] == "user":     # nothing came back: hand the message back
-            unsent = self.chat["messages"].pop()["content"]
-            if not self.input.toPlainText():
-                self.input.setPlainText(unsent)
+            self._take_back()
             self._write("(no reply)", "#888")
             self._save()
         if error:
@@ -2796,7 +3106,7 @@ class LauncherWindow(QMainWindow):
         file_menu.addAction(options_action)
 
         sampler_action = QAction("Sampler", self)
-        sampler_action.triggered.connect(self._open_sampler)
+        sampler_action.triggered.connect(lambda: self._open_sampler())
         file_menu.addAction(sampler_action)
 
         calibrate_action = QAction("Calibrate GPU Split...", self)
@@ -2840,6 +3150,7 @@ class LauncherWindow(QMainWindow):
         panel_layout.addWidget(splitter)
         self.slide = SlidePanel(self.chat, panel, self.chat.input_area_height)
         self.chat.split.splitterMoved.connect(self.slide._place)
+        self.chat.edit_sampler.connect(self._open_sampler)
         self.chat.reply_started.connect(lambda: self.slide.set_open(False))     # it would cover the reply
         outer.addWidget(self.slide)
 
@@ -2910,6 +3221,9 @@ class LauncherWindow(QMainWindow):
         kv_header = self._make_label("KV Cache")
         kv_header.setFixedWidth(80)
         header_row.addWidget(kv_header)
+        think_header = self._make_label("Thinking")
+        think_header.setFixedWidth(80)
+        header_row.addWidget(think_header)
         spacer_label = QLabel("")
         spacer_label.setFixedWidth(80)
         header_row.addWidget(spacer_label)
@@ -2948,6 +3262,18 @@ class LauncherWindow(QMainWindow):
         # Connect AFTER setting the initial index so construction doesn't fire a save.
         self.kv_combo.currentIndexChanged.connect(self._on_kv_type_changed)
         selector_row.addWidget(self.kv_combo)
+        self.think_combo = QComboBox()
+        self.think_combo.setFixedHeight(36)
+        self.think_combo.setFixedWidth(80)
+        self.think_combo.setToolTip(
+            "Auto: a model that can think before it answers does so. Off: it answers straight away. "
+            "Applies from the next launch, to every app that uses the chat endpoint."
+        )
+        self.think_combo.addItem("Auto", "auto")
+        self.think_combo.addItem("Off", "off")
+        self.think_combo.activated.connect(
+            lambda _i: self._remember_settings(thinking=self.think_combo.currentData()))
+        selector_row.addWidget(self.think_combo)
         refresh_btn = QPushButton("Refresh")
         refresh_btn.setFixedWidth(80)
         refresh_btn.setFixedHeight(36)
@@ -3241,7 +3567,8 @@ class LauncherWindow(QMainWindow):
                     "Some changes will take effect after restarting the server.",
                 )
 
-    def _open_sampler(self):
+    def _open_sampler(self, profile=None):
+        """Edit the sampler profiles, or one of them (that of the chat's system prompt)."""
         # Gather current model list for associations
         model_list = []
         for i in range(self.model_combo.count()):
@@ -3249,10 +3576,11 @@ class LauncherWindow(QMainWindow):
             if txt and txt != "No models found":
                 model_list.append(txt)
 
-        dlg = SamplerDialog(self._config, model_list=model_list, parent=self)
+        dlg = SamplerDialog(self._config, model_list=model_list, parent=self, profile=profile)
         if dlg.exec_() == QDialog.Accepted:
             self._config = dlg.config
             _save_config(self._config)
+        self.chat.refresh()
 
     def _open_help(self):
         # Keep a reference so it isn't garbage-collected
@@ -3365,7 +3693,7 @@ class LauncherWindow(QMainWindow):
             self.model_combo.setEnabled(False)
             return
         gguf_files = sorted(
-            (f for f in os.listdir(model_dir) if f.lower().endswith(".gguf")
+            (f for f in os.listdir(model_dir) if f.lower().endswith(".gguf") and not is_mmproj(f)
              # a split model is one entry, opened through its first part; llama.cpp finds the others
              and not re.search(r"-(?!00001)\d{5}-of-\d{5}\.gguf$", f, re.I)),
             key=str.lower,
@@ -3413,7 +3741,7 @@ class LauncherWindow(QMainWindow):
     # ── Remembered settings ──────────────────────────────────────────────
 
     def _remember_settings(self, **settings):
-        """Keep settings (ctx, kv) for the selected model, and as the last used of its family."""
+        """Keep settings (ctx, kv, thinking) for the selected model, and as the last used of its family."""
         model = self._model_name()
         if not self.model_combo.isEnabled() or not model:
             return
@@ -3438,7 +3766,7 @@ class LauncherWindow(QMainWindow):
     def _on_launch_clicked(self):
         """Launch, and make what was launched the starting point next time."""
         self._remember_model()
-        settings = {"kv": self.kv_combo.currentData()}
+        settings = {"kv": self.kv_combo.currentData(), "thinking": self.think_combo.currentData()}
         if self.ctx_combo.count() > 1:              # only the 2K placeholder until the VRAM is known
             settings["ctx"] = self.ctx_combo.currentData()
         self._remember_settings(**settings)
@@ -3610,6 +3938,7 @@ class LauncherWindow(QMainWindow):
 
     def _on_model_changed(self, _index):
         self._ctx_user_chosen = False
+        self.think_combo.setCurrentIndex(max(0, self.think_combo.findData(self._remembered("thinking"))))
         i = self.kv_combo.findData(self._remembered("kv"))
         if i >= 0:
             self.kv_combo.blockSignals(True)
@@ -3896,6 +4225,13 @@ class LauncherWindow(QMainWindow):
             cmd += ["-ctv", ctv]
         if ctk != "f16" or ctv != "f16":
             cmd += ["-fa", "on"]
+
+        mmproj = find_mmproj(model_path)
+        if mmproj:
+            cmd += ["--mmproj", mmproj]
+
+        if self.think_combo.currentData() == "off":
+            cmd += ["--reasoning", "off"]
 
         # ── Sampler parameters ──
         # Check for model-specific profile, fall back to active profile

@@ -52,12 +52,15 @@ GPU renderer such as WanGP when that needs the card.
   "Default" profile is read-only.
 
 ### Chat
-- The window is a chat with the running model: replies stream in, Stop ends one early. It uses the launched
-  sampler profile.
+- The window is a chat with the running model: replies stream in, Stop ends one early.
 - Chats are saved as you go (`~/.config/llamaherder/chats`, one JSON file each) and the last one reopens at start.
 - **System prompts** are picked from a list above the chat. **Edit Prompts** adds, changes, copies and deletes them;
   each belongs to one model (in any version or quantization) or to every model, and each model starts new chats with
-  the one used last.
+  the one used last. Every prompt is tied to a sampler profile, its own unless you choose another, starting from
+  Default. **Edit Sampler** changes it, and it applies from the next message without relaunching the model.
+- **Images**: drop or paste them into the message box, or use **Image...**. The model must be able to see: put its vision
+  file next to it as `mmproj-<model name>.gguf` (e.g. `mmproj-Qwen4-35B-A3B-F16.gguf`) and it is loaded at launch.
+  Large images are scaled down to 1600 pixels. Summaries of older messages keep what was said about an image, not the image.
 - **Memory** holds a chat's system prompt, notes the model is always reminded of, and a running summary. When a chat
   fills three quarters of the context, the model summarizes the older messages and gets the summary in their place.
   The full text stays in the chat, and the summary can be edited.
@@ -65,7 +68,7 @@ GPU renderer such as WanGP when that needs the card.
   model starts to answer; the bar at the top slides it up or down.
 
 ### Remembers what you used
-- The last model is selected again at start. Context size and KV cache type are kept per model, and a model used
+- The last model is selected again at start. Context size, KV cache type and thinking (Auto or Off) are kept per model, and a model used
   for the first time starts with the last ones used in its family (same name and size, any version or quantization).
 - Only one LlamaHerder runs at a time: starting it again brings up the open window.
 
