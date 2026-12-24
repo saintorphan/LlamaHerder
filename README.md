@@ -67,6 +67,7 @@ GPU renderer such as WanGP when that needs the card.
 ### Remembers what you used
 - The last model is selected again at start. Context size and KV cache type are kept per model, and a model used
   for the first time starts with the last ones used in its family (same name and size, any version or quantization).
+- Only one LlamaHerder runs at a time: starting it again brings up the open window.
 
 ### Server control
 - Launch / switch model, stop, and unload (frees the VRAM of every llama-server on the machine).

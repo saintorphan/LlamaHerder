@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Llama Cluster Launcher — PyQt5 GUI for llama.cpp RPC cluster inference."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -36,6 +37,7 @@ from PyQt5.QtCore import QEasingCurve, QEvent, Qt, QThread, QTimer, QVariantAnim
 from PyQt5.QtGui import (
     QColor, QFont, QIcon, QPainter, QPalette, QPixmap, QTextCharFormat, QTextCursor, QTextDocument,
 )
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtWidgets import (
     QAction, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
@@ -3109,6 +3111,12 @@ class LauncherWindow(QMainWindow):
         if reason == QSystemTrayIcon.DoubleClick:
             self._toggle_visibility()
 
+    def bring_to_front(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def _toggle_visibility(self):
         if self.isVisible():
             self.hide()
@@ -4353,12 +4361,65 @@ class LauncherWindow(QMainWindow):
         event.accept()
 
 
+class SingleInstance:
+    """One LlamaHerder per user: two would overwrite each other's settings and fight over the cards.
+
+    The lock belongs to the process, so the system drops it even after a crash. A second start asks the first one, over
+    a local socket, to show its window."""
+
+    def __init__(self):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        self._name = "llamaherder-" + hashlib.sha256(os.path.realpath(CONFIG_DIR).encode()).hexdigest()[:16]
+        self._server = None
+        self._file = open(os.path.join(CONFIG_DIR, "llamaherder.lock"), "a+b")
+        try:
+            if platform.system() == "Windows":
+                import msvcrt
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.first = True
+        except OSError:
+            self.first = False
+
+    def listen(self, show):
+        """First copy: call show() whenever another one is started."""
+        QLocalServer.removeServer(self._name)       # left over from a crash; the lock says nobody uses it
+        self._server = QLocalServer()
+        self._server.setSocketOptions(QLocalServer.UserAccessOption)
+
+        def connected():
+            self._server.nextPendingConnection().close()
+            show()
+        self._server.newConnection.connect(connected)
+        self._server.listen(self._name)
+
+    def show_first(self):
+        """Second copy: True when the first one was reached."""
+        for _ in range(10):                         # it may still be starting
+            sock = QLocalSocket()
+            sock.connectToServer(self._name)
+            if sock.waitForConnected(500):
+                sock.disconnectFromServer()
+                return True
+            time.sleep(0.5)
+        return False
+
+
 def main():
     app = QApplication(sys.argv)
+    instance = SingleInstance()
+    if not instance.first:
+        if not instance.show_first():
+            QMessageBox.information(None, "LlamaHerder", "LlamaHerder is already running. Look for its tray icon.")
+        return
     config = _load_config()
     _apply_theme(app, config.get("theme", "dark"))
     window = LauncherWindow(config)
     window.show()
+    instance.listen(window.bring_to_front)
     sys.exit(app.exec_())
 
 
