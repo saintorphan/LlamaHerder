@@ -51,6 +51,23 @@ GPU renderer such as WanGP when that needs the card.
 - Named profiles, and **model associations** that switch the profile when a model launches. The built-in
   "Default" profile is read-only.
 
+### Chat
+- The window is a chat with the running model: replies stream in, Stop ends one early. It uses the launched
+  sampler profile.
+- Chats are saved as you go (`~/.config/llamaherder/chats`, one JSON file each) and the last one reopens at start.
+- **System prompts** are picked from a list above the chat. **Edit Prompts** adds, changes, copies and deletes them;
+  each belongs to one model (in any version or quantization) or to every model, and each model starts new chats with
+  the one used last.
+- **Memory** holds a chat's system prompt, notes the model is always reminded of, and a running summary. When a chat
+  fills three quarters of the context, the model summarizes the older messages and gets the summary in their place.
+  The full text stays in the chat, and the summary can be edited.
+- The controls and the server output are a panel over the chat. It is open at start and slides up when the
+  model starts to answer; the bar at the top slides it up or down.
+
+### Remembers what you used
+- The last model is selected again at start. Context size and KV cache type are kept per model, and a model used
+  for the first time starts with the last ones used in its family (same name and size, any version or quantization).
+
 ### Server control
 - Launch / switch model, stop, and unload (frees the VRAM of every llama-server on the machine).
 - Live monitor of slots, prompt and generation tokens, and tokens per second; searchable server log;
