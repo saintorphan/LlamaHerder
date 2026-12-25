@@ -51,6 +51,27 @@ GPU renderer such as WanGP when that needs the card.
 - Named profiles, and **model associations** that switch the profile when a model launches. The built-in
   "Default" profile is read-only.
 
+### Chat
+- The window is a chat with the running model: replies stream in, Stop ends one early.
+- Chats are saved as you go (`~/.config/llamaherder/chats`, one JSON file each) and the last one reopens at start.
+- **System prompts** are picked from a list above the chat. **Edit Prompts** adds, changes, copies and deletes them;
+  each belongs to one model (in any version or quantization) or to every model, and each model starts new chats with
+  the one used last. Every prompt is tied to a sampler profile, its own unless you choose another, starting from
+  Default. **Edit Sampler** changes it, and it applies from the next message without relaunching the model.
+- **Images**: drop or paste them into the message box, or use **Image...**. The model must be able to see: put its vision
+  file next to it as `mmproj-<model name>.gguf` (e.g. `mmproj-Qwen4-35B-A3B-F16.gguf`) and it is loaded at launch.
+  Large images are scaled down to 1600 pixels. Summaries of older messages keep what was said about an image, not the image.
+- **Memory** holds a chat's system prompt, notes the model is always reminded of, and a running summary. When a chat
+  fills three quarters of the context, the model summarizes the older messages and gets the summary in their place.
+  The full text stays in the chat, and the summary can be edited.
+- The controls and the server output are a panel over the chat. It is open at start and slides up when the
+  model starts to answer; the bar at the top slides it up or down.
+
+### Remembers what you used
+- The last model is selected again at start. Context size, KV cache type and thinking (Auto or Off) are kept per model, and a model used
+  for the first time starts with the last ones used in its family (same name and size, any version or quantization).
+- Only one LlamaHerder runs at a time: starting it again brings up the open window.
+
 ### Server control
 - Launch / switch model, stop, and unload (frees the VRAM of every llama-server on the machine).
 - Live monitor of slots, prompt and generation tokens, and tokens per second; searchable server log;
@@ -77,20 +98,24 @@ In **File > Options**, set your model directory and the path to `llama-server` (
 is on your PATH), and add any RPC workers. Pick a model and a context size, and press **Launch**.
 With an NVIDIA and an Intel card, run **File > Calibrate GPU Split** once.
 
-### Windows, NVIDIA + Intel Arc
+### Windows, one NVIDIA card
 
-The Windows port is new and has not been tested on a Windows machine with both cards yet.
-
-1. Install the current NVIDIA and Intel Arc drivers. The CUDA toolkit and oneAPI are not needed.
-2. From **one** [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases), download these zips and extract
-   them all into `%USERPROFILE%\llama.cpp`. The build numbers must match.
+1. Install the current NVIDIA driver and [Python](https://www.python.org/downloads/) 3.10 or newer (tick **Add python.exe
+   to PATH**). The CUDA toolkit is not needed.
+2. From **one** [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases) (the ones named `bXXXX`), download
+   these two zips and extract both into `%USERPROFILE%\llama.cpp`, so that `llama-server.exe` is directly in that folder:
    - `llama-bXXXX-bin-win-cuda-13.5-x64.zip`
    - `cudart-llama-bin-win-cuda-13.5-x64.zip`
-   - `llama-bXXXX-bin-win-sycl-x64.zip`
-3. Run `llama-server.exe --list-devices` there. It should list both a `CUDA0` and a `SYCL0` card.
-4. `python -m pip install PyQt5 psutil`, then double-click `launcher.cmd`.
+3. Put your `.gguf` models in `%USERPROFILE%\models`, or choose another folder in **File > Options**.
+4. [Download LlamaHerder](https://github.com/saintorphan/LlamaHerder/archive/refs/heads/main.zip), extract it and
+   double-click `launcher.cmd`. The first start installs PyQt5 and psutil.
 
-`server_env_script` is not needed with these zips. For your own oneAPI build it can name a `.bat` or `.cmd` file.
+### Windows, NVIDIA + Intel Arc
+
+Not tested on a Windows machine with both cards yet. As above, but also extract `llama-bXXXX-bin-win-sycl-x64.zip` of the
+same release into that folder and install the Intel Arc driver (oneAPI is not needed). `llama-server.exe --list-devices`
+should then list both a `CUDA0` and a `SYCL0` card. `server_env_script` is not needed with these zips; for your own
+oneAPI build it can name a `.bat` or `.cmd` file.
 
 ## Configuration
 

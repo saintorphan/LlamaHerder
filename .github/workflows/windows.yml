@@ -1,0 +1,45 @@
+name: Windows
+on:
+  push:
+    branches: [main, windows-port]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: llama.cpp (CPU build) and a tiny model
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api 'repos/ggml-org/llama.cpp/releases?per_page=20' -q '[.[] | select(any(.assets[]; .name | endswith("bin-win-cpu-x64.zip")))][0].tag_name')
+          gh release download "$tag" -R ggml-org/llama.cpp -p '*bin-win-cpu-x64.zip' -O llama.zip
+          mkdir llama && 7z x -ollama llama.zip > /dev/null
+          curl -fsSL --retry 3 -o tiny.gguf https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+      - name: launcher.cmd installs what is missing and opens the window
+        shell: pwsh
+        run: |
+          cmd /c launcher.cmd
+          Start-Sleep 8
+          $p = Get-Process pythonw -ErrorAction SilentlyContinue
+          if (-not $p) { throw "LlamaHerder did not stay open" }
+          "window title: $($p.MainWindowTitle)"
+          $p | Stop-Process -Force
+      - name: Smoke test
+        shell: bash
+        run: |
+          server=$(find llama -name llama-server.exe | head -1)
+          PYTHONIOENCODING=utf-8 python tests/smoke.py "$server" tiny.gguf shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots
+          if-no-files-found: ignore
