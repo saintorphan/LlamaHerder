@@ -8,10 +8,11 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-python -c "import PyQt5.QtWidgets, psutil" 2>nul
+rem PyQt5 5.15.12 crashes at random on Windows, even with an empty window, so another version replaces it.
+python -c "import sys, psutil, PyQt5.QtWidgets; from PyQt5.QtCore import PYQT_VERSION_STR as v; sys.exit(v == '5.15.12')" 2>nul
 if errorlevel 1 (
     echo Installing PyQt5 and psutil...
-    python -m pip install PyQt5 psutil
+    python -m pip install PyQt5==5.15.11 psutil
     if errorlevel 1 (
         pause
         exit /b 1

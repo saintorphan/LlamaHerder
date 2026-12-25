@@ -2,6 +2,7 @@
 """Llama Cluster Launcher — PyQt5 GUI for llama.cpp RPC cluster inference."""
 
 import base64
+import faulthandler
 import functools
 import hashlib
 import http.client
@@ -4831,6 +4832,10 @@ class SingleInstance:
 
 
 def main():
+    if sys.stderr is None:                          # pythonw on Windows: keep errors, there is no console to show them
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        sys.stdout = sys.stderr = open(os.path.join(CONFIG_DIR, "errors.log"), "w", encoding="utf-8", buffering=1)
+        faulthandler.enable(sys.stderr)
     app = QApplication(sys.argv)
     instance = SingleInstance()
     if not instance.first:

@@ -80,7 +80,7 @@ GPU renderer such as WanGP when that needs the card.
 ## Requirements
 
 - **Linux**, or **Windows 11** (new, see below), for LlamaHerder itself. The RPC worker also runs on macOS.
-- Python 3.10+ and PyQt5; on Windows also psutil.
+- Python 3.10+ and PyQt5 (on Windows 5.15.11, not 5.15.12); on Windows also psutil.
 - llama.cpp's `llama-server` (and `llama-bench` next to it for calibration). For NVIDIA + Intel in one
   process, a build with `GGML_BACKEND_DL=ON` and both the CUDA and SYCL backends; see
   [docs/B70-PLAN.md](docs/B70-PLAN.md).
@@ -109,6 +109,8 @@ With an NVIDIA and an Intel card, run **File > Calibrate GPU Split** once.
 3. Put your `.gguf` models in `%USERPROFILE%\models`, or choose another folder in **File > Options**.
 4. [Download LlamaHerder](https://github.com/saintorphan/LlamaHerder/archive/refs/heads/main.zip), extract it and
    double-click `launcher.cmd`. The first start installs PyQt5 and psutil.
+   (If you install PyQt5 yourself, take 5.15.11: 5.15.12 crashes on Windows.) If the window does not appear, look in
+   `%USERPROFILE%\.config\llamaherder\errors.log`.
 
 ### Windows, NVIDIA + Intel Arc
 
